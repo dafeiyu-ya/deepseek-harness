@@ -1,6 +1,37 @@
-# DeepSeek Harness
+# DeepSeek Harness (Windows ARM64 / 手机 PocketNT 适配版)
 
 [English](README.md) | 中文
+
+> [!NOTE]
+> 本仓库（[`dafeiyu-ya/deepseek-harness`](https://github.com/dafeiyu-ya/deepseek-harness)）是基于官方上游仓库 **[deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)** 维护的 **Windows ARM64 (`win-arm64`) 个人云端构建与发布分支**，主要用于在 **ARM64 Windows 设备** 以及 **安卓手机通过 [PocketNT](https://github.com/everettjf/PocketNT) 运行的 Windows 11 ARM64 环境** 中开箱即用地安装和运行 DeepSeek Harness 桌面端。
+>
+> 上游官方仓库：[https://github.com/deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)
+
+## Windows ARM64 预构建发布与手机使用说明
+
+- **下载页面**：前往 [GitHub Releases](https://github.com/dafeiyu-ya/deepseek-harness/releases) 获取最新签名产物（由 GitHub Actions `windows-11-arm` 原生构建机自动构建、使用 `dafeiyu` 证书签名并加盖 DigiCert RFC 3161 时间戳）：
+  - **手机 PocketNT 推荐**：
+    - `deepseek-harness-<version>-win-arm64-setup-arm64.exe`：原生 64 位 ARM64（`0xAA64`）自解压安装器（无 32 位 x86 NSIS 依赖，已内置微软 ARM64 VC++ 运行库）。
+    - `deepseek-harness-<version>-win-arm64-portable.zip`：免安装绿色便携版（解压后直接运行 `DeepSeek Harness.exe`）。
+  - **常规 Windows 11 ARM64 电脑**：`deepseek-harness-<version>-win-arm64.exe`（标准 NSIS 安装器）。
+  - **签名根证书**：`dafeiyu-root-ca.cer`（可选安装到「本地计算机 → 受信任的根证书颁发机构」以通过完整 Authenticode 信任校验）。
+- **在手机 PocketNT 上运行的实用提示**：
+  - **解除下载拦截**：在 PocketNT 的浏览器里直接下载 `.exe` 会带 `:Zone.Identifier` 标记，可能触发 `smartscreen.exe` 崩溃导致资源管理器卡死；建议优先下载 `portable.zip` 解压运行，或在文件属性中勾选「解除锁定」后再运行安装器。
+  - **控制子进程数量**：安卓限制单应用最多 32 个子进程，建议使用以下参数启动以合并 Chromium 服务进程：
+    ```bat
+    "DeepSeek Harness.exe" --renderer-process-limit=3 --enable-features=NetworkServiceInProcess2 --disable-features=RendererAppContainer,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,StorageServiceOutOfProcess
+    ```
+  - **正常退出应用**：Windows 版点右上角 `×` 默认最小化到托盘；在 PocketNT 下请通过左上角菜单 **「应用」→「退出」** 彻底退出程序。
+  - **开启插件市场「发现」页**：在侧栏 **插件 → 实验性** 下开启 **「自定义插件索引」**，即可在「发现」页添加第三方 `format: 1` 索引源。
+- **本分支相对上游的改动**：
+  - 桌面端 Windows 签名链路新增云端 PFX 证书模式（保留原有 SafeNet 硬件令牌模式）。
+  - 新增 VS 2026 / MSVC 14.52 ARM64 下的 `app-cast` 编译兼容修复。
+  - 新增原生 64 位 ARM64 自解压安装程序（[arm64-sfx-installer.cpp](apps/desktop/installer/arm64-sfx-installer.cpp)）与便携版打包流程。
+  - 新增 GitHub Actions 云端自动构建与发布工作流（[release-win-arm64.yml](.github/workflows/release-win-arm64.yml)）。
+
+---
+
+## 关于上游 DeepSeek Harness
 
 DeepSeek Harness（`dsh`）是由 [DeepSeek AI](https://deepseek.com) 开发的开源 agent harness（智能体框架）。
 
