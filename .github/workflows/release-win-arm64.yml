@@ -254,6 +254,153 @@ jobs:
       - name: Build, sign, and verify Windows ARM64 installer
         run: pnpm run package:desktop:win:arm64
 
+      - name: Build & sign native ARM64 portable ZIP and native ARM64 SFX installer (PocketNT compatible)
+        env:
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_SIGN_PFX_PASSWORD) {
+            Write-Host "::add-mask::$($env:WINDOWS_SIGN_PFX_PASSWORD)"
+          }
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          $version = [string]$pkg.version
+          $artifactsDir = (Resolve-Path 'apps/desktop/.desktop-build/targets/win-arm64/artifacts').Path
+          $unpackedDir = Join-Path $artifactsDir 'win-arm64-unpacked'
+          if (-not (Test-Path -LiteralPath (Join-Path $unpackedDir 'DeepSeek Harness.exe'))) {
+            throw "Expected unpacked ARM64 app not found at $unpackedDir"
+          }
+
+          # Stage portable copy and bundle Microsoft-signed ARM64 VC++ CRT DLLs for clean Windows / PocketNT environments
+          $portableStage = Join-Path $env:RUNNER_TEMP 'dsh-win-arm64-portable-stage'
+          if (Test-Path -LiteralPath $portableStage) {
+            Remove-Item -LiteralPath $portableStage -Recurse -Force
+          }
+          Copy-Item -LiteralPath $unpackedDir -Destination $portableStage -Recurse
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | Select-Object -First 1).Trim()
+          if (-not $vsPath) { throw 'Visual Studio ARM64 installation not found' }
+
+          $crtDir = Get-ChildItem -Path (Join-Path $vsPath 'VC/Redist/MSVC') -Directory -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\arm64\\Microsoft\.VC\d+\.CRT$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($crtDir) {
+            Write-Host "Bundling ARM64 VC++ CRT DLLs from: $($crtDir.FullName)"
+            foreach ($dllName in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'concrt140.dll')) {
+              $srcDll = Join-Path $crtDir.FullName $dllName
+              $dstDll = Join-Path $portableStage $dllName
+              if ((Test-Path -LiteralPath $srcDll) -and (-not (Test-Path -LiteralPath $dstDll))) {
+                Copy-Item -LiteralPath $srcDll -Destination $dstDll
+                Write-Host "  Bundled $dllName"
+              }
+            }
+          } else {
+            Write-Warning 'ARM64 VC++ CRT redist directory not found; relying on system CRT'
+          }
+
+          # Create portable ZIP with standard DEFLATE compression readable by Explorer, 7-Zip, tar.exe, and .NET ZipFile
+          $portableZip = Join-Path $artifactsDir "deepseek-harness-$version-win-arm64-portable.zip"
+          if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($portableStage, $portableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          Write-Host "Created portable ZIP: $portableZip ($([Math]::Round((Get-Item $portableZip).Length / 1MB, 1)) MB)"
+
+          # Compile native 64-bit ARM64 self-extracting installer stub (/MT statically linked, PE machine 0xAA64)
+          $sfxBuildDir = Join-Path $env:RUNNER_TEMP 'dsh-arm64-sfx-build'
+          if (Test-Path -LiteralPath $sfxBuildDir) { Remove-Item -LiteralPath $sfxBuildDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $sfxBuildDir | Out-Null
+
+          $vcvars = Join-Path $vsPath 'VC/Auxiliary/Build/vcvarsall.bat'
+          $srcCpp = (Resolve-Path 'apps/desktop/installer/arm64-sfx-installer.cpp').Path
+          $stubExe = Join-Path $sfxBuildDir 'arm64-sfx-stub.exe'
+          $compileCmd = Join-Path $sfxBuildDir 'compile-sfx.cmd'
+          $compileLines = @(
+            '@echo off',
+            ('call "{0}" arm64 >nul' -f $vcvars),
+            'if errorlevel 1 exit /b %errorlevel%',
+            ('cl /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /W4 /UNICODE /DUNICODE /D_UNICODE "{0}" /Fo"{1}" /Fe"{2}" /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib gdi32.lib shell32.lib ole32.lib advapi32.lib comctl32.lib' -f $srcCpp, (Join-Path $sfxBuildDir 'arm64-sfx-installer.obj'), $stubExe)
+          )
+          [IO.File]::WriteAllLines($compileCmd, $compileLines, [Text.Encoding]::Default)
+          & $env:ComSpec /d /c $compileCmd
+          if ($LASTEXITCODE -ne 0) { throw 'Native ARM64 SFX installer compilation failed' }
+
+          # Verify stub is native ARM64 (0xAA64) and compute PE overlay start
+          $stubBytes = [IO.File]::ReadAllBytes($stubExe)
+          $peOffset = [BitConverter]::ToInt32($stubBytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($stubBytes, $peOffset + 4)
+          if ($machine -ne 0xAA64) { throw ("Expected ARM64 PE machine 0xAA64, got 0x{0:X4}" -f $machine) }
+          $numSections = [BitConverter]::ToUInt16($stubBytes, $peOffset + 6)
+          $optSize = [BitConverter]::ToUInt16($stubBytes, $peOffset + 20)
+          $secTable = $peOffset + 24 + $optSize
+          [uint64]$overlayStart = 0
+          for ($i = 0; $i -lt $numSections; $i++) {
+            $entry = $secTable + ($i * 40)
+            $rawSize = [uint64][BitConverter]::ToUInt32($stubBytes, $entry + 16)
+            $rawPtr = [uint64][BitConverter]::ToUInt32($stubBytes, $entry + 20)
+            if (($rawPtr + $rawSize) -gt $overlayStart) { $overlayStart = $rawPtr + $rawSize }
+          }
+          Write-Host "ARM64 SFX stub compiled: machine=0xAA64, size=$($stubBytes.Length), overlayStart=$overlayStart"
+
+          # Assemble native ARM64 setup executable: [PE stub trimmed/aligned to overlayStart] + [24-byte header] + [ZIP]
+          $arm64SetupExe = Join-Path $artifactsDir "deepseek-harness-$version-win-arm64-setup-arm64.exe"
+          if (Test-Path -LiteralPath $arm64SetupExe) { Remove-Item -LiteralPath $arm64SetupExe -Force }
+          $zipSize = [uint64](Get-Item -LiteralPath $portableZip).Length
+          $magicBytes = [Text.Encoding]::ASCII.GetBytes("DSHARM64ZIPV1`0`0`0")
+          $sizeBytes = [BitConverter]::GetBytes($zipSize)
+
+          $outStream = [IO.File]::Create($arm64SetupExe)
+          try {
+            $stubWriteLen = [Math]::Min([int]$overlayStart, $stubBytes.Length)
+            $outStream.Write($stubBytes, 0, $stubWriteLen)
+            if ($overlayStart -gt [uint64]$stubWriteLen) {
+              $pad = New-Object byte[] ([int]($overlayStart - [uint64]$stubWriteLen))
+              $outStream.Write($pad, 0, $pad.Length)
+            }
+            $outStream.Write($magicBytes, 0, $magicBytes.Length)
+            $outStream.Write($sizeBytes, 0, $sizeBytes.Length)
+            $inStream = [IO.File]::OpenRead($portableZip)
+            try { $inStream.CopyTo($outStream) } finally { $inStream.Dispose() }
+          } finally {
+            $outStream.Dispose()
+          }
+
+          # Sign and RFC 3161 timestamp the native ARM64 setup executable with our dafeiyu PFX certificate
+          $pfxPath = Join-Path $env:DSH_PACKAGING_CONFIG_DIR 'secrets\codesign.pfx'
+          $signArgs = @('sign', '/v', '/fd', 'sha256', '/f', $pfxPath)
+          if ($env:WINDOWS_SIGN_PFX_PASSWORD) { $signArgs += @('/p', $env:WINDOWS_SIGN_PFX_PASSWORD) }
+          $signArgs += $arm64SetupExe
+          & $env:SIGNTOOL_PATH @signArgs
+          if ($LASTEXITCODE -ne 0) { throw 'signtool sign failed for native ARM64 setup executable' }
+
+          $tsOk = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & $env:SIGNTOOL_PATH timestamp /v /tr 'http://timestamp.digicert.com' /td sha256 $arm64SetupExe
+            if ($LASTEXITCODE -eq 0) { $tsOk = $true; break }
+            Start-Sleep -Seconds ($attempt * 2)
+          }
+          if (-not $tsOk) { throw 'signtool timestamp failed for native ARM64 setup executable' }
+
+          # Smoke-test the signed native ARM64 setup executable right here on windows-11-arm!
+          $verifySig = Get-AuthenticodeSignature -LiteralPath $arm64SetupExe
+          if ($verifySig.Status -ne 'Valid' -or $null -eq $verifySig.TimeStamperCertificate -or $verifySig.SignerCertificate.Thumbprint -ine $env:EXPECTED_CERT_THUMBPRINT) {
+            throw "Native ARM64 setup signature verification failed: status=$($verifySig.Status)"
+          }
+          $smokeInstallDir = Join-Path $env:RUNNER_TEMP 'dsh-arm64-sfx-smoke'
+          if (Test-Path -LiteralPath $smokeInstallDir) { Remove-Item -LiteralPath $smokeInstallDir -Recurse -Force }
+          $proc = Start-Process -FilePath $arm64SetupExe -ArgumentList @('--silent', '--no-launch', '--no-shortcuts', '--install-dir', $smokeInstallDir) -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "Native ARM64 setup smoke extraction failed with exit code $($proc.ExitCode)" }
+          foreach ($rel in @('DeepSeek Harness.exe', 'resources\app.asar')) {
+            $checkPath = Join-Path $smokeInstallDir $rel
+            if (-not (Test-Path -LiteralPath $checkPath)) { throw "Native ARM64 setup smoke missing $rel" }
+          }
+          $appSig = Get-AuthenticodeSignature -LiteralPath (Join-Path $smokeInstallDir 'DeepSeek Harness.exe')
+          if ($appSig.Status -ne 'Valid') { throw "Extracted DeepSeek Harness.exe signature invalid: $($appSig.Status)" }
+          Write-Host "Native ARM64 SFX installer verified cleanly: $arm64SetupExe"
+          Remove-Item -LiteralPath $smokeInstallDir -Recurse -Force
+          Remove-Item -LiteralPath $portableStage -Recurse -Force
+          Remove-Item -LiteralPath $sfxBuildDir -Recurse -Force
+
       - name: Verify installer signature and stage release assets
         id: stage
         env:
@@ -267,25 +414,33 @@ jobs:
           Write-Host "Artifacts directory: $artifactsDir"
           Get-ChildItem -LiteralPath $artifactsDir | Format-Table Name, Length -AutoSize
 
-          $installer = Get-ChildItem -LiteralPath $artifactsDir -Filter 'deepseek-harness-*-win-arm64.exe' | Select-Object -First 1
+          $installer = Get-ChildItem -LiteralPath $artifactsDir -Filter "deepseek-harness-$version-win-arm64.exe" | Select-Object -First 1
           if (-not $installer) {
-            throw "Expected win-arm64 installer not found in $artifactsDir"
+            throw "Expected win-arm64 NSIS installer not found in $artifactsDir"
+          }
+          $arm64Setup = Get-ChildItem -LiteralPath $artifactsDir -Filter "deepseek-harness-$version-win-arm64-setup-arm64.exe" | Select-Object -First 1
+          if (-not $arm64Setup) {
+            throw "Expected native ARM64 setup installer not found in $artifactsDir"
+          }
+          $portableZip = Get-ChildItem -LiteralPath $artifactsDir -Filter "deepseek-harness-$version-win-arm64-portable.zip" | Select-Object -First 1
+          if (-not $portableZip) {
+            throw "Expected portable ZIP not found in $artifactsDir"
           }
 
-          $sig = Get-AuthenticodeSignature -LiteralPath $installer.FullName
-          Write-Host "Installer signature status: $($sig.Status)"
-          Write-Host "Installer signer: $($sig.SignerCertificate.Subject)"
-          Write-Host "Installer thumbprint: $($sig.SignerCertificate.Thumbprint)"
-          Write-Host "Installer timestamper: $($sig.TimeStamperCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') {
-            throw "Installer Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+          foreach ($exeFile in @($installer, $arm64Setup)) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exeFile.FullName
+            Write-Host "[$($exeFile.Name)] status=$($sig.Status) signer=$($sig.SignerCertificate.Subject) thumbprint=$($sig.SignerCertificate.Thumbprint)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature for $($exeFile.Name) is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Authenticode signature for $($exeFile.Name) is missing an RFC 3161 timestamp"
+            }
+            if ($sig.SignerCertificate.Thumbprint -ine $env:EXPECTED_CERT_THUMBPRINT) {
+              throw "Thumbprint mismatch for $($exeFile.Name): expected $($env:EXPECTED_CERT_THUMBPRINT), got $($sig.SignerCertificate.Thumbprint)"
+            }
           }
-          if ($null -eq $sig.TimeStamperCertificate) {
-            throw 'Installer Authenticode signature is missing an RFC 3161 timestamp'
-          }
-          if ($sig.SignerCertificate.Thumbprint -ine $env:EXPECTED_CERT_THUMBPRINT) {
-            throw "Installer thumbprint mismatch: expected $($env:EXPECTED_CERT_THUMBPRINT), got $($sig.SignerCertificate.Thumbprint)"
-          }
+          $sig = Get-AuthenticodeSignature -LiteralPath $arm64Setup.FullName
 
           $stageDir = Join-Path $env:RUNNER_TEMP 'dsh-win-arm64-release'
           if (Test-Path -LiteralPath $stageDir) {
@@ -293,8 +448,10 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
+          Copy-Item -LiteralPath $arm64Setup.FullName -Destination $stageDir
+          Copy-Item -LiteralPath $portableZip.FullName -Destination $stageDir
           Copy-Item -LiteralPath $installer.FullName -Destination $stageDir
-          foreach ($pattern in @('*.blockmap', '*.yml', 'win-arm64-release.json')) {
+          foreach ($pattern in @('*.blockmap', 'stable.yml', 'develop.yml', 'nightly.yml', 'win-arm64-release.json')) {
             Get-ChildItem -LiteralPath $artifactsDir -Filter $pattern -File | ForEach-Object {
               Copy-Item -LiteralPath $_.FullName -Destination $stageDir
             }
@@ -356,8 +513,14 @@ jobs:
           $notes = @(
             "## DeepSeek Harness Desktop for Windows ARM64 ($version)",
             "",
+            "### 下载说明 / Which file to download",
+            "- **PocketNT (Android 上运行 ARM64 Windows) 推荐**：",
+            "  - **原生 64 位 ARM64 安装器（可直接双击运行）**：``deepseek-harness-$version-win-arm64-setup-arm64.exe``（纯 ARM64 ``0xAA64`` 可执行文件，非 32 位 x86 NSIS，已内嵌 ARM64 VC++ 运行库）",
+            "  - **免安装绿色便携版（解压即用）**：``deepseek-harness-$version-win-arm64-portable.zip``（解压后直接双击 ``DeepSeek Harness.exe`` 运行）",
+            "- **常规 Windows 11 ARM64 电脑（标准 NSIS 安装器）**：``$installerName``（注：NSIS 外壳为 32 位 x86，PocketNT 不支持 32 位程序，PocketNT 请使用上面两个文件）",
+            "",
+            "### 构建与签名信息",
             "- **Target**: Native Windows 11 ARM64 (``win-arm64``)",
-            "- **Installer**: ``$installerName``",
             "- **Source Commit**: ``$commit``",
             "- **Update Channel**: ``$env:DSH_DESKTOP_UPDATE_CHANNEL``",
             "- **Authenticode Signer**: ``$env:EXPECTED_CERT_SUBJECT`` (SHA-1: ``$env:EXPECTED_CERT_THUMBPRINT``)",
