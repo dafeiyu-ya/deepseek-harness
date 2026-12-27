@@ -37,17 +37,36 @@ async function compileProbe(compiler: string, source: string, output: string, en
 export async function preflightWindowsSigning(options: SigningPreflightOptions): Promise<void> {
   const { environment, runDirectory } = options
   const record = (event: object): void => { recordPackagingEvent(runDirectory, event) }
+  const pfxMode = Boolean(environment.DSH_DESKTOP_WINDOWS_PFX_FILE?.trim())
   const signer = createWindowsTokenSigner({
     certificateFile: environment.DSH_DESKTOP_WINDOWS_CER_FILE,
     signTool: environment.DSH_DESKTOP_WINDOWS_SIGNTOOL,
     keyContainer: environment.DSH_DESKTOP_WINDOWS_KEY_CONTAINER,
     tokenPin: environment.DSH_DESKTOP_WINDOWS_TOKEN_PIN,
+    pfxFile: environment.DSH_DESKTOP_WINDOWS_PFX_FILE,
+    pfxPassword: environment.DSH_DESKTOP_WINDOWS_PFX_PASSWORD,
     runDirectory,
     stateDirectory: options.stateDirectory,
   })
   const state = options.stateDirectory ?? join(homedir(), '.dsh-desktop-signing')
   const lock = join(state, 'attempt.json')
-  const compiler = join(environment.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319/csc.exe')
+  const systemRoot = environment.SystemRoot ?? 'C:\\Windows'
+  const compilerCandidates = [
+    join(systemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
+    join(systemRoot, 'Microsoft.NET/Framework/v4.0.30319/csc.exe'),
+  ]
+  let compiler = compilerCandidates[0]
+  for (const candidate of compilerCandidates) {
+    try {
+      if ((await lstat(candidate)).isFile()) {
+        compiler = candidate
+        break
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+  }
   await access(join(runDirectory, 'run.json'))
   for (const path of [join(runDirectory, 'fatal.json'), lock]) {
     try { await lstat(path) }
@@ -73,12 +92,16 @@ export async function preflightWindowsSigning(options: SigningPreflightOptions):
     compilerSha256: createHash('sha256').update(await readFile(compiler)).digest('hex'),
     signToolSha256: createHash('sha256').update(await readFile(environment.DSH_DESKTOP_WINDOWS_SIGNTOOL!)).digest('hex'),
     certificateSha256: createHash('sha256').update(certificate).digest('hex') })
-  const identity = await (options.inspectIdentity ?? inspectWindowsTokenIdentity)({
-    certificate, container: environment.DSH_DESKTOP_WINDOWS_KEY_CONTAINER!.trim(),
-    environment: scrubWindowsSigningEnvironment(environment),
-  })
-  record({ type: 'signing-preflight-public-identity', result: identity, pinSupplied: false })
-  if (identity !== 'matched') throw new Error(windowsTokenIdentityFailure(identity))
+  if (pfxMode) {
+    record({ type: 'signing-preflight-pfx-identity', result: 'configured' })
+  } else {
+    const identity = await (options.inspectIdentity ?? inspectWindowsTokenIdentity)({
+      certificate, container: environment.DSH_DESKTOP_WINDOWS_KEY_CONTAINER!.trim(),
+      environment: scrubWindowsSigningEnvironment(environment),
+    })
+    record({ type: 'signing-preflight-public-identity', result: identity, pinSupplied: false })
+    if (identity !== 'matched') throw new Error(windowsTokenIdentityFailure(identity))
+  }
   await (options.compile ?? compileProbe)(compiler, source, output, environment)
   const inspect = options.inspect ?? inspectWindowsRuntimeSignature
   if ((await inspect(output)).status !== 'NotSigned') throw new Error('Windows signing preflight requires a new unsigned probe')

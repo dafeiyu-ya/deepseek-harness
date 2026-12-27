@@ -35,6 +35,24 @@ export function scrubWindowsSigningEnvironment(environment) {
       && !name.startsWith(WINDOWS_SIGNING_ENVIRONMENT_PREFIX)))
 }
 
+function resolvePfxIdentity(input) {
+  const candidate = input.pfxFile?.trim()
+  if (!candidate) return undefined
+  let pfxFile
+  try {
+    pfxFile = realpathSync(candidate)
+    if (!statSync(pfxFile).isFile()) throw new Error('not a file')
+  }
+  catch {
+    throw new Error(`Windows PFX signing certificate file is missing or invalid: ${candidate}`)
+  }
+  const pfxPassword = input.pfxPassword ?? ''
+  if (typeof pfxPassword !== 'string' || pfxPassword.includes('\0')) {
+    throw new Error('DSH_DESKTOP_WINDOWS_PFX_PASSWORD cannot contain NUL characters')
+  }
+  return { pfxFile, pfxPassword }
+}
+
 function resolveTokenIdentity(input) {
   const keyContainer = input.keyContainer?.trim()
   if (!keyContainer) {
@@ -160,15 +178,16 @@ export function buildWindowsSigningEnvironment(environment, input) {
 }
 
 /**
- * Serialize SafeNet signing and stop all queued tasks after the first failure.
+ * Serialize Windows signing (PFX file or SafeNet token) and stop all queued tasks after the first failure.
  *
- * @param {{ certificateFile?: string, signTool?: string, tokenPin?: string, keyContainer?: string, commandInterpreter?: string, runDirectory?: string, stateDirectory?: string, preserveSignature?: (path: string) => Promise<boolean> }} options Release identity, supervised run, verified-copy preservation, and test-only isolated interlock directory.
+ * @param {{ certificateFile?: string, signTool?: string, tokenPin?: string, keyContainer?: string, pfxFile?: string, pfxPassword?: string, commandInterpreter?: string, runDirectory?: string, stateDirectory?: string, preserveSignature?: (path: string) => Promise<boolean> }} options Release identity, supervised run, verified-copy preservation, and test-only isolated interlock directory.
  * @returns {(configuration: { path: string, hash: string, isNest: boolean }) => Promise<void>} The signing hook.
  */
 export function createWindowsTokenSigner(options) {
   const { path: certificateFile, certificate } = resolveCertificateFile(options.certificateFile)
   const signTool = resolveSignTool(options.signTool)
-  const { keyContainer, tokenPin } = resolveTokenIdentity(options)
+  const pfxIdentity = resolvePfxIdentity(options)
+  const tokenIdentity = pfxIdentity === undefined ? resolveTokenIdentity(options) : undefined
   const commandInterpreter = options.commandInterpreter
     ?? process.env.ComSpec
     ?? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe')
@@ -180,7 +199,7 @@ export function createWindowsTokenSigner(options) {
       }
       if (configuration.isNest) throw new Error('Windows release signing does not support appended signatures')
       if (await options.preserveSignature?.(configuration.path)) return
-      const secrets = [tokenPin]
+      const secrets = pfxIdentity !== undefined ? [pfxIdentity.pfxPassword] : [tokenIdentity.tokenPin]
       const runDirectory = options.runDirectory ?? process.env.DSH_DESKTOP_PACKAGING_RUN_DIR
       if (!runDirectory) throw new Error('Windows hardware signing requires a supervised packaging run')
       const { inspectWindowsRuntimeSignature: inspect } = await import('./windows-runtime-signature.mjs')
@@ -199,23 +218,38 @@ export function createWindowsTokenSigner(options) {
               stateDirectory: options.stateDirectory, target: path })
             let result
             try {
-              const operation = execFileAsync(commandInterpreter, [
-                '/d',
-                '/v:off',
-                '/c',
-                WINDOWS_SIGN_SCRIPT,
-              ], {
-                cwd: WINDOWS_SIGN_SCRIPT_DIRECTORY,
-                env: buildWindowsSigningEnvironment(process.env, {
-                  certificateFile,
-                  signTool,
-                  path,
-                  isNest: false,
-                  tokenPin,
-                  keyContainer,
-                }),
-                windowsHide: true,
-              })
+              const operation = pfxIdentity !== undefined
+                ? execFileAsync(signTool, [
+                    'sign',
+                    '/v',
+                    '/fd',
+                    'sha256',
+                    '/f',
+                    pfxIdentity.pfxFile,
+                    ...(pfxIdentity.pfxPassword !== '' ? ['/p', pfxIdentity.pfxPassword] : []),
+                    path,
+                  ], {
+                    env: scrubWindowsSigningEnvironment(process.env),
+                    windowsHide: true,
+                    timeout: 60_000,
+                  })
+                : execFileAsync(commandInterpreter, [
+                    '/d',
+                    '/v:off',
+                    '/c',
+                    WINDOWS_SIGN_SCRIPT,
+                  ], {
+                    cwd: WINDOWS_SIGN_SCRIPT_DIRECTORY,
+                    env: buildWindowsSigningEnvironment(process.env, {
+                      certificateFile,
+                      signTool,
+                      path,
+                      isNest: false,
+                      tokenPin: tokenIdentity.tokenPin,
+                      keyContainer: tokenIdentity.keyContainer,
+                    }),
+                    windowsHide: true,
+                  })
               attempt.started(operation.child?.pid ?? null)
               result = await operation
               const signature = await inspect(path)

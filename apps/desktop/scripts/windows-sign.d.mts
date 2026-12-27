@@ -32,6 +32,8 @@ export function createWindowsTokenSigner(options: {
   signTool?: string | undefined
   tokenPin?: string | undefined
   keyContainer?: string | undefined
+  pfxFile?: string | undefined
+  pfxPassword?: string | undefined
   commandInterpreter?: string | undefined
   runDirectory?: string | undefined
   stateDirectory?: string | undefined

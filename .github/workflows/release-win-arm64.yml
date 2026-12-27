@@ -1,0 +1,400 @@
+name: Build & Release Desktop · Windows ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (leave empty to auto-generate v<version>-win-arm64)'
+        type: string
+        default: ''
+        required: false
+      update_channel:
+        description: 'Desktop update channel'
+        type: choice
+        options: [stable, develop, nightly]
+        default: stable
+        required: true
+      compression_level:
+        description: 'NSIS installer compression level (3 = faster, 7 = smaller)'
+        type: choice
+        options: ['3', '7']
+        default: '3'
+        required: true
+      prerelease:
+        description: 'Mark GitHub Release as prerelease (auto when version has prerelease suffix)'
+        type: choice
+        options: [auto, 'true', 'false']
+        default: auto
+        required: true
+  push:
+    tags:
+      - 'v*'
+      - 'dsh-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-win-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Sign & Publish (win-arm64)
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DSH_DESKTOP_TARGET_ARCH: arm64
+      DSH_DESKTOP_UPDATE_CHANNEL: ${{ inputs.update_channel || 'stable' }}
+      DSH_TELEMETRY_DISABLED: '1'
+      PACKAGE_WINDOWS_COMPRESSION_LEVEL: ${{ inputs.compression_level || '3' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+          clean: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5.0.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+          cache: 'pnpm'
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v5.4.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify Visual Studio C++ ARM64 & x86 toolchains and locate SignTool
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "OS Architecture: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          Write-Host "Process Architecture: $([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)"
+          node -p "'Node: ' + process.version + ' (' + process.platform + '/' + process.arch + ')'"
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw 'vswhere.exe not found on runner'
+          }
+
+          $vsPath = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1).Trim()
+          if (-not $vsPath) {
+            throw 'No Visual Studio installation found on runner'
+          }
+          Write-Host "Visual Studio: $vsPath"
+
+          $requiredComponents = @(
+            'Microsoft.VisualStudio.Component.VC.Tools.ARM64',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+          )
+          $missing = @()
+          foreach ($comp in $requiredComponents) {
+            $found = (& $vswhere -latest -products '*' -requires $comp -property installationPath | Select-Object -First 1)
+            if (-not $found) {
+              $missing += $comp
+            } else {
+              Write-Host "Found VS component: $comp"
+            }
+          }
+          if ($missing.Count -gt 0) {
+            Write-Host "Installing missing VS components: $($missing -join ', ')"
+            $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/setup.exe'
+            if (-not (Test-Path -LiteralPath $vsInstaller)) {
+              throw "Visual Studio Installer setup.exe not found at $vsInstaller"
+            }
+            $args = @('modify', '--installPath', $vsPath, '--quiet', '--norestart', '--nocache')
+            foreach ($comp in $missing) {
+              $args += @('--add', $comp)
+            }
+            $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "Visual Studio component installation failed with exit code $($proc.ExitCode)"
+            }
+            foreach ($comp in $missing) {
+              $verify = (& $vswhere -latest -products '*' -requires $comp -property installationPath | Select-Object -First 1)
+              if (-not $verify) {
+                throw "Component still missing after installation: $comp"
+              }
+              Write-Host "Installed VS component: $comp"
+            }
+          }
+
+          $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $signTool = $null
+          foreach ($archDir in @('arm64', 'x64', 'x86')) {
+            $candidate = Get-ChildItem -Path $kitsRoot -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Directory.Name -ieq $archDir } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($candidate) {
+              $signTool = $candidate.FullName
+              break
+            }
+          }
+          if (-not $signTool) {
+            throw "signtool.exe not found under $kitsRoot"
+          }
+          Write-Host "SignTool: $signTool"
+          "SIGNTOOL_PATH=$signTool" >> $env:GITHUB_ENV
+
+      - name: Configure Windows PFX signing and packaging preset
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          WINDOWS_SIGN_ROOT_CA_CER_BASE64: ${{ secrets.WINDOWS_SIGN_ROOT_CA_CER_BASE64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WINDOWS_SIGN_PFX_BASE64) {
+            throw 'Missing required secret WINDOWS_SIGN_PFX_BASE64'
+          }
+          if ($null -eq $env:WINDOWS_SIGN_PFX_PASSWORD) {
+            throw 'Missing required secret WINDOWS_SIGN_PFX_PASSWORD'
+          }
+          if ($env:WINDOWS_SIGN_PFX_PASSWORD) {
+            Write-Host "::add-mask::$($env:WINDOWS_SIGN_PFX_PASSWORD)"
+          }
+
+          $configRoot = 'C:\dsh-packaging'
+          $cacheRoot = 'C:\dsh-sig-cache'
+          if (Test-Path -LiteralPath $configRoot) {
+            Remove-Item -LiteralPath $configRoot -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path $configRoot 'presets') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $configRoot 'secrets') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $configRoot 'certificates') | Out-Null
+
+          $pfxPath = Join-Path $configRoot 'secrets\codesign.pfx'
+          $leafCerPath = Join-Path $configRoot 'certificates\leaf.cer'
+          $rootCaCerPath = Join-Path $configRoot 'certificates\dafeiyu-root-ca.cer'
+
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64.Trim()))
+
+          # Extract leaf Code Signing X.509 certificate (.cer) from the PFX bundle
+          $collection = [System.Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+          $collection.Import($pfxPath, $env:WINDOWS_SIGN_PFX_PASSWORD, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+          $leafCert = $null
+          foreach ($cert in $collection) {
+            $hasCodeSigning = $false
+            $isCa = $false
+            foreach ($ext in $cert.Extensions) {
+              if ($ext -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+                foreach ($oid in $ext.EnhancedKeyUsages) {
+                  if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') { $hasCodeSigning = $true }
+                }
+              }
+              if ($ext -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]) {
+                if ($ext.CertificateAuthority) { $isCa = $true }
+              }
+            }
+            if ($cert.HasPrivateKey -and $hasCodeSigning -and (-not $isCa)) {
+              $leafCert = $cert
+              break
+            }
+          }
+          if (-not $leafCert) {
+            throw 'No non-CA Code Signing leaf certificate with private key found inside WINDOWS_SIGN_PFX_BASE64'
+          }
+          [IO.File]::WriteAllBytes($leafCerPath, $leafCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+          Write-Host "Leaf certificate subject: $($leafCert.Subject)"
+          Write-Host "Leaf certificate thumbprint: $($leafCert.Thumbprint)"
+          "EXPECTED_CERT_THUMBPRINT=$($leafCert.Thumbprint)" >> $env:GITHUB_ENV
+          "EXPECTED_CERT_SUBJECT=$($leafCert.Subject)" >> $env:GITHUB_ENV
+
+          # Trust custom Root CA on this runner if provided (e.g. private/self-signed official release CA)
+          if ($env:WINDOWS_SIGN_ROOT_CA_CER_BASE64) {
+            [IO.File]::WriteAllBytes($rootCaCerPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_ROOT_CA_CER_BASE64.Trim()))
+            Import-Certificate -FilePath $rootCaCerPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+            Write-Host "Installed custom Root CA into Cert:\LocalMachine\Root"
+            "RELEASE_ROOT_CA_CER=$rootCaCerPath" >> $env:GITHUB_ENV
+          }
+
+          $compression = if ($env:PACKAGE_WINDOWS_COMPRESSION_LEVEL) { $env:PACKAGE_WINDOWS_COMPRESSION_LEVEL } else { '3' }
+          $presetEnv = @(
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh',
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production',
+            'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://github.com',
+            "DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{}'",
+            "DSH_DESKTOP_WINDOWS_SIGNATURE_CACHE_DIR=$cacheRoot",
+            'DSH_DESKTOP_WINDOWS_SIGNATURE_CACHE_CONCURRENCY=4',
+            "DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=$compression"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $configRoot 'presets\production.env'), "$presetEnv`n", [Text.UTF8Encoding]::new($false))
+
+          $passVal = $env:WINDOWS_SIGN_PFX_PASSWORD
+          if ($passVal.Contains("'")) {
+            $escaped = $passVal.Replace('\', '\\').Replace('"', '\"')
+            $passLine = "DSH_DESKTOP_WINDOWS_PFX_PASSWORD=`"$escaped`""
+          } else {
+            $passLine = "DSH_DESKTOP_WINDOWS_PFX_PASSWORD='$passVal'"
+          }
+          $signingEnv = @(
+            "DSH_DESKTOP_WINDOWS_CER_FILE=$leafCerPath",
+            "DSH_DESKTOP_WINDOWS_PFX_FILE=$pfxPath",
+            $passLine,
+            "DSH_DESKTOP_WINDOWS_SIGNTOOL=$env:SIGNTOOL_PATH"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $configRoot 'secrets\windows-signing.env'), "$signingEnv`n", [Text.UTF8Encoding]::new($false))
+
+          "DSH_PACKAGING_CONFIG_DIR=$configRoot" >> $env:GITHUB_ENV
+          "DSH_PACKAGING_PRESET=production" >> $env:GITHUB_ENV
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Preflight packaging configuration and toolchain
+        run: pnpm run package:desktop:win:arm64 -- --check
+
+      - name: Build, sign, and verify Windows ARM64 installer
+        run: pnpm run package:desktop:win:arm64
+
+      - name: Verify installer signature and stage release assets
+        id: stage
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          $version = [string]$pkg.version
+          $artifactsDir = Resolve-Path 'apps/desktop/.desktop-build/targets/win-arm64/artifacts'
+          Write-Host "Artifacts directory: $artifactsDir"
+          Get-ChildItem -LiteralPath $artifactsDir | Format-Table Name, Length -AutoSize
+
+          $installer = Get-ChildItem -LiteralPath $artifactsDir -Filter 'deepseek-harness-*-win-arm64.exe' | Select-Object -First 1
+          if (-not $installer) {
+            throw "Expected win-arm64 installer not found in $artifactsDir"
+          }
+
+          $sig = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+          Write-Host "Installer signature status: $($sig.Status)"
+          Write-Host "Installer signer: $($sig.SignerCertificate.Subject)"
+          Write-Host "Installer thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          Write-Host "Installer timestamper: $($sig.TimeStamperCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') {
+            throw "Installer Authenticode signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+          }
+          if ($null -eq $sig.TimeStamperCertificate) {
+            throw 'Installer Authenticode signature is missing an RFC 3161 timestamp'
+          }
+          if ($sig.SignerCertificate.Thumbprint -ine $env:EXPECTED_CERT_THUMBPRINT) {
+            throw "Installer thumbprint mismatch: expected $($env:EXPECTED_CERT_THUMBPRINT), got $($sig.SignerCertificate.Thumbprint)"
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'dsh-win-arm64-release'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item -LiteralPath $installer.FullName -Destination $stageDir
+          foreach ($pattern in @('*.blockmap', '*.yml', 'win-arm64-release.json')) {
+            Get-ChildItem -LiteralPath $artifactsDir -Filter $pattern -File | ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination $stageDir
+            }
+          }
+          if ($env:RELEASE_ROOT_CA_CER -and (Test-Path -LiteralPath $env:RELEASE_ROOT_CA_CER)) {
+            Copy-Item -LiteralPath $env:RELEASE_ROOT_CA_CER -Destination (Join-Path $stageDir 'dafeiyu-root-ca.cer')
+          }
+
+          $hashes = Get-ChildItem -LiteralPath $stageDir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), (($hashes -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+
+          $tag = '${{ inputs.release_tag }}'.Trim()
+          if (-not $tag) {
+            if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $tag = $env:GITHUB_REF_NAME
+            } else {
+              $tag = "v$version-win-arm64"
+            }
+          }
+          $prereleaseInput = '${{ inputs.prerelease }}'
+          if ($prereleaseInput -eq 'true') {
+            $isPrerelease = 'true'
+          } elseif ($prereleaseInput -eq 'false') {
+            $isPrerelease = 'false'
+          } else {
+            $isPrerelease = if ($version -match '-') { 'true' } else { 'false' }
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          "installer_name=$($installer.Name)" >> $env:GITHUB_OUTPUT
+          "stage_dir=$stageDir" >> $env:GITHUB_OUTPUT
+          "timestamper=$($sig.TimeStamperCertificate.Subject)" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.stage.outputs.tag }}'
+          $version = '${{ steps.stage.outputs.version }}'
+          $isPrerelease = '${{ steps.stage.outputs.prerelease }}' -eq 'true'
+          $installerName = '${{ steps.stage.outputs.installer_name }}'
+          $stageDir = '${{ steps.stage.outputs.stage_dir }}'
+          $commit = (git rev-parse --short HEAD).Trim()
+
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes = @(
+            "## DeepSeek Harness Desktop for Windows ARM64 ($version)",
+            "",
+            "- **Target**: Native Windows 11 ARM64 (``win-arm64``)",
+            "- **Installer**: ``$installerName``",
+            "- **Source Commit**: ``$commit``",
+            "- **Update Channel**: ``$env:DSH_DESKTOP_UPDATE_CHANNEL``",
+            "- **Authenticode Signer**: ``$env:EXPECTED_CERT_SUBJECT`` (SHA-1: ``$env:EXPECTED_CERT_THUMBPRINT``)",
+            "- **Timestamp Authority**: ``${{ steps.stage.outputs.timestamper }}``",
+            "",
+            "### 证书信任说明 / Certificate Trust",
+            "如果使用随本仓库发布的自签正式根证书（``dafeiyu-root-ca.cer``），在 Windows ARM64 设备上双击 ``dafeiyu-root-ca.cer`` 并安装到「本地计算机 → 受信任的根证书颁发机构」后，即可完整通过 Windows Authenticode 签名校验。"
+          ) -join "`n"
+          [IO.File]::WriteAllText($notesPath, "$notes`n", [Text.UTF8Encoding]::new($false))
+
+          $assets = (Get-ChildItem -LiteralPath $stageDir -File | Sort-Object Name).FullName
+          $exists = $true
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+            gh release edit $tag --title "DeepSeek Harness $version (Windows ARM64)" --notes-file $notesPath --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          } else {
+            $createArgs = @(
+              'release', 'create', $tag,
+              '--repo', $env:GITHUB_REPOSITORY,
+              '--target', $env:GITHUB_SHA,
+              '--title', "DeepSeek Harness $version (Windows ARM64)",
+              '--notes-file', $notesPath
+            )
+            if ($isPrerelease) { $createArgs += '--prerelease' }
+            $createArgs += $assets
+            gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }
+
+      - name: Upload packaging diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: win-arm64-packaging-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Clean up signing secrets from runner
+        if: always()
+        run: |
+          if (Test-Path -LiteralPath 'C:\dsh-packaging') {
+            Remove-Item -LiteralPath 'C:\dsh-packaging' -Recurse -Force -ErrorAction SilentlyContinue
+          }
