@@ -51,12 +51,10 @@ export async function preflightWindowsSigning(options: SigningPreflightOptions):
   const state = options.stateDirectory ?? join(homedir(), '.dsh-desktop-signing')
   const lock = join(state, 'attempt.json')
   const systemRoot = environment.SystemRoot ?? 'C:\\Windows'
-  const compilerCandidates = [
-    join(systemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
-    join(systemRoot, 'Microsoft.NET/Framework/v4.0.30319/csc.exe'),
-  ]
-  let compiler = compilerCandidates[0]
-  for (const candidate of compilerCandidates) {
+  const primaryCompiler = join(systemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe')
+  const fallbackCompiler = join(systemRoot, 'Microsoft.NET/Framework/v4.0.30319/csc.exe')
+  let compiler = primaryCompiler
+  for (const candidate of [primaryCompiler, fallbackCompiler]) {
     try {
       if ((await lstat(candidate)).isFile()) {
         compiler = candidate
