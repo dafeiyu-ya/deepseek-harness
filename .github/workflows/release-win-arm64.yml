@@ -256,6 +256,9 @@ jobs:
 
       - name: Verify installer signature and stage release assets
         id: stage
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
           $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
@@ -306,7 +309,7 @@ jobs:
           }
           [IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), (($hashes -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
-          $tag = '${{ inputs.release_tag }}'.Trim()
+          $tag = if ($env:INPUT_RELEASE_TAG) { $env:INPUT_RELEASE_TAG.Trim() } else { '' }
           if (-not $tag) {
             if ($env:GITHUB_REF_TYPE -eq 'tag') {
               $tag = $env:GITHUB_REF_NAME
@@ -314,7 +317,7 @@ jobs:
               $tag = "v$version-win-arm64"
             }
           }
-          $prereleaseInput = '${{ inputs.prerelease }}'
+          $prereleaseInput = if ($env:INPUT_PRERELEASE) { $env:INPUT_PRERELEASE.Trim() } else { 'auto' }
           if ($prereleaseInput -eq 'true') {
             $isPrerelease = 'true'
           } elseif ($prereleaseInput -eq 'false') {
@@ -333,13 +336,20 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.stage.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.stage.outputs.version }}
+          RELEASE_PRERELEASE: ${{ steps.stage.outputs.prerelease }}
+          RELEASE_INSTALLER_NAME: ${{ steps.stage.outputs.installer_name }}
+          RELEASE_STAGE_DIR: ${{ steps.stage.outputs.stage_dir }}
+          RELEASE_TIMESTAMPER: ${{ steps.stage.outputs.timestamper }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = '${{ steps.stage.outputs.tag }}'
-          $version = '${{ steps.stage.outputs.version }}'
-          $isPrerelease = '${{ steps.stage.outputs.prerelease }}' -eq 'true'
-          $installerName = '${{ steps.stage.outputs.installer_name }}'
-          $stageDir = '${{ steps.stage.outputs.stage_dir }}'
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $isPrerelease = $env:RELEASE_PRERELEASE -eq 'true'
+          $installerName = $env:RELEASE_INSTALLER_NAME
+          $stageDir = $env:RELEASE_STAGE_DIR
+          $timestamper = $env:RELEASE_TIMESTAMPER
           $commit = (git rev-parse --short HEAD).Trim()
 
           $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
@@ -351,7 +361,7 @@ jobs:
             "- **Source Commit**: ``$commit``",
             "- **Update Channel**: ``$env:DSH_DESKTOP_UPDATE_CHANNEL``",
             "- **Authenticode Signer**: ``$env:EXPECTED_CERT_SUBJECT`` (SHA-1: ``$env:EXPECTED_CERT_THUMBPRINT``)",
-            "- **Timestamp Authority**: ``${{ steps.stage.outputs.timestamper }}``",
+            "- **Timestamp Authority**: ``$timestamper``",
             "",
             "### 证书信任说明 / Certificate Trust",
             "如果使用随本仓库发布的自签正式根证书（``dafeiyu-root-ca.cer``），在 Windows ARM64 设备上双击 ``dafeiyu-root-ca.cer`` 并安装到「本地计算机 → 受信任的根证书颁发机构」后，即可完整通过 Windows Authenticode 签名校验。"
